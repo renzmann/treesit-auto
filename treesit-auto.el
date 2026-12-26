@@ -526,17 +526,46 @@ installation of the grammar is successful, activate the tree-sitter major mode."
       (when (treesit-auto--ready-p lang)
         (funcall ts-mode)))))
 
+(defvar treesit-auto--ready-cache (make-hash-table :test #'eq)
+  "Cache mapping language symbols to `treesit-ready-p' results.")
+
+(defvar treesit-auto--ready-cache-env nil
+  "Snapshot of `user-emacs-directory' and `treesit-extra-load-path'.")
+
+;;;###autoload
+(defun treesit-auto-clear-cache ()
+  "Clear cached `treesit-ready-p' results maintained by `treesit-auto'."
+  (interactive)
+  (clrhash treesit-auto--ready-cache)
+  (setq treesit-auto--ready-cache-env nil))
+
+(defun treesit-auto--lang-ready-p (lang)
+  "Return non-nil if the tree-sitter grammar for LANG is ready.
+Results are cached in `treesit-auto--ready-cache' and invalidated
+automatically when `treesit-extra-load-path' or `user-emacs-directory'
+changes, or when a grammar is installed via `treesit-install-language-grammar'."
+  (let ((env (cons user-emacs-directory treesit-extra-load-path)))
+    (unless (equal env treesit-auto--ready-cache-env)
+      (clrhash treesit-auto--ready-cache)
+      (setq treesit-auto--ready-cache-env
+            (cons user-emacs-directory (copy-sequence treesit-extra-load-path)))))
+  (let ((cached (gethash lang treesit-auto--ready-cache :miss)))
+    (if (eq cached :miss)
+        (puthash lang (and (treesit-ready-p lang t) t) treesit-auto--ready-cache)
+      cached)))
+
+(defun treesit-auto--invalidate-lang-cache (lang &rest _)
+  "Remove LANG from `treesit-auto--ready-cache'."
+  (remhash lang treesit-auto--ready-cache))
+
 (defun treesit-auto--ready-p (mode)
   "Determine if MODE is tree-sitter ready.
 
 MODE can be either the tree-sitter enhanced version or one of the
 fallback modes."
-  (when-let* ((recipe (treesit-auto--get-mode-recipe mode))
-              (lang (treesit-auto-recipe-lang recipe))
-              (ts-mode (treesit-auto-recipe-ts-mode recipe)))
-    (and (treesit-ready-p lang t)
-         (fboundp mode)
-         (fboundp ts-mode))))
+  (when-let* (((fboundp mode))
+              (recipe (treesit-auto--get-mode-recipe mode)))
+    (treesit-auto--recipe-ready-p recipe)))
 
 (defun treesit-auto--prompt-to-install-package (lang)
   "Ask the user if they want to install a tree-sitter grammar for `LANG'.
@@ -553,7 +582,9 @@ Non-nil only if installation completed without any errors."
     ;; warning buffer. I don't think this is by design but just
     ;; because of the way `display-warning' works, so this might not
     ;; work in the future.
-    (not (treesit-install-language-grammar lang))))
+    (unwind-protect
+        (not (treesit-install-language-grammar lang))
+      (remhash lang treesit-auto--ready-cache))))
 
 (defun treesit-auto--get-mode-recipe (&optional mode)
   "Look up the recipe for MODE.  If MODE is nil, use the current `major-mode'."
@@ -576,16 +607,28 @@ Non-nil only if installation completed without any errors."
    (lambda (r) (memq (treesit-auto-recipe-lang r) treesit-auto-langs))
    treesit-auto-recipe-list))
 
-(defun treesit-auto--build-major-mode-remap-alist ()
-  "Construct `major-mode-remap-alist' using all known recipes."
-  (append major-mode-remap-alist
-          (let ((remap-alist '()))
-            (cl-loop for recipe in (treesit-auto--selected-recipes)
-                     for ts-mode = (treesit-auto-recipe-ts-mode recipe)
-                     when (treesit-auto--ready-p ts-mode)
-                     do (dolist (remap (ensure-list (treesit-auto-recipe-remap recipe)))
-                          (push (cons remap ts-mode) remap-alist))
-                     finally return remap-alist))))
+(defun treesit-auto--build-major-mode-remap-alist (&optional mode)
+  "Construct `major-mode-remap-alist' using known recipes.
+When MODE is non-nil, only consider recipes whose `:remap' includes MODE,
+and skip probing if MODE is already present in `major-mode-remap-alist'."
+  (if (and mode (assq mode major-mode-remap-alist))
+      major-mode-remap-alist
+    (let ((remap-alist '()))
+      (cl-loop for recipe in (treesit-auto--selected-recipes)
+               for remaps = (ensure-list (treesit-auto-recipe-remap recipe))
+               when (and (or (null mode) (memq mode remaps))
+                         (treesit-auto--recipe-ready-p recipe))
+               do (let ((ts-mode (treesit-auto-recipe-ts-mode recipe)))
+                    (if mode
+                        (unless (assq mode remap-alist)
+                          (push (cons mode ts-mode) remap-alist))
+                      (dolist (remap remaps)
+                        (unless (or (assq remap major-mode-remap-alist)
+                                    (assq remap remap-alist))
+                          (push (cons remap ts-mode) remap-alist))))))
+      (if remap-alist
+          (append major-mode-remap-alist remap-alist)
+        major-mode-remap-alist))))
 
 (defun treesit-auto--build-treesit-source-alist ()
   "Construct the `treesit-language-source-alist' using all known recipes."
@@ -622,7 +665,9 @@ how to modify the behavior of this function."
       (princ prompt))
     (when (or (eq treesit-auto-install t) ; Quiet mode is off
               (y-or-n-p "Install missing grammars? "))
-      (mapcar 'treesit-install-language-grammar to-install))))
+      (unwind-protect
+          (mapcar #'treesit-install-language-grammar to-install)
+        (treesit-auto-clear-cache)))))
 
 (define-minor-mode treesit-auto-mode
   "Toggle `global-treesit-auto-mode'."
@@ -647,24 +692,23 @@ how to modify the behavior of this function."
                   (push mode modes))
              finally return modes))
   (if global-treesit-auto-mode
-      ;; adding advice to set-auto-mode-0 is potentially dangerous
-      ;; but we need to temporary update major-mode-remap-alist
-      ;; and not modify the user specified list which will allow
-      ;; the user to be in control of existing remaps.
-      (advice-add #'set-auto-mode-0 :before #'treesit-auto--set-major-remap)
-    (advice-remove #'set-auto-mode-0 #'treesit-auto--set-major-remap)))
+      (progn
+        ;; Temporarily bind `major-mode-remap-alist' around `set-auto-mode-0'
+        ;; so user-specified remaps remain untouched and take precedence.
+        (advice-add #'set-auto-mode-0 :around #'treesit-auto--set-major-remap)
+        (advice-add #'treesit-install-language-grammar :after
+                    #'treesit-auto--invalidate-lang-cache))
+    (advice-remove #'set-auto-mode-0 #'treesit-auto--set-major-remap)
+    (advice-remove #'treesit-install-language-grammar
+                   #'treesit-auto--invalidate-lang-cache)
+    (treesit-auto-clear-cache)))
 
-(defun treesit-auto--set-major-remap (&rest _)
-  "Locally set `major-mode-remap-alist' with all known recipes."
-  ;; even though major-mode-remap-alist is set as local here,
-  ;; when a major-mode matches the mode will be added to the top of
-  ;; auto-mode-alist so it can't be really "switched off" afterwards.
-  ;; The user needs to restart emacs or somehow reset auto-mode-alist to
-  ;; the original.
-  ;; For this mode to keep a cached copy is dangerous as it will be a global
-  ;; replacement and ignores all changes while this mode is active, so
-  ;; don't think it is a valid option.
-  (setq-local major-mode-remap-alist (treesit-auto--build-major-mode-remap-alist)))
+(defun treesit-auto--set-major-remap (orig-fn mode &rest args)
+  "Call ORIG-FN with MODE and ARGS, extending `major-mode-remap-alist' for MODE."
+  (if (or (null mode) (assq mode major-mode-remap-alist))
+      (apply orig-fn mode args)
+    (let ((major-mode-remap-alist (treesit-auto--build-major-mode-remap-alist mode)))
+      (apply orig-fn mode args))))
 
 (defun treesit-auto--on ()
   "Turn `treesit-auto-mode' on."
@@ -672,7 +716,8 @@ how to modify the behavior of this function."
 
 (defun treesit-auto--recipe-ready-p (recipe)
   "Non-nil if the language associated with RECIPE is tree-sitter ready."
-  (treesit-auto--ready-p (treesit-auto-recipe-ts-mode recipe)))
+  (and (fboundp (treesit-auto-recipe-ts-mode recipe))
+       (treesit-auto--lang-ready-p (treesit-auto-recipe-lang recipe))))
 
 (defun treesit-auto--filter-recipes-with-langs (langs recipes)
   "Filter RECIPES down to only those corresponding to LANGS."
